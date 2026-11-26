@@ -1,23 +1,31 @@
-"""Command dispatch and hidden password prompts; never display file contents."""
+"""CLI operations, terminal-only passwords and fixed public error messages."""
 import argparse
+from contextlib import contextmanager
+import hmac
 import sys
-import getpass
-import resource
-import warnings
-from pathlib import Path
+import termios
 
-from Crypto.Random import get_random_bytes
-from sfm import storage
-from sfm.crypto import VaultError, decode
-from sfm.vault import initialize, unlock, timestamp
-
-from sfm import __version__
+from sfm import __version__, audit, memory, storage
+from sfm.crypto import AUTH_ERROR
+from sfm.errors import AuthenticationError, CompletionError, VaultError
+from sfm.paths import filename, path_arg
+from sfm.records import timestamp
+from sfm.vault import initialize, unlock
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 2
 
 
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        # argparse messages can contain untrusted values and terminal controls.
+        self.exit(EXIT_USAGE, 'sfm: invalid arguments. Use sfm --help.\n')
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="sfm", description="Secure File Manager (encrypted vault)")
+    p = Parser(prog="sfm", description="Secure File Manager (encrypted vault)")
     p.add_argument("--version", action="version", version=f"sfm {__version__}")
     p.add_argument("--vault", default="~/.sfm-vault", help="vault directory")
     sub = p.add_subparsers(dest="command", required=True)
@@ -36,92 +44,114 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("mv", help="rename a file in the vault")
     m.add_argument("old")
     m.add_argument("new")
-    sub.add_parser("rm", help="delete a file from the vault").add_argument("name")
+    sub.add_parser("rm", help="remove a file and rotate the vault key").add_argument("name")
     sub.add_parser("verify", help="check vault integrity")
     sub.add_parser("passwd", help="change the password")
     sub.add_parser("rekey", help="rotate the master key")
     return p
 
 
-def prompt(label="Master password: "):
-    # Refuse getpass's echoing fallback when no secure terminal is available.
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        return getpass.getpass(label)
-
-
+@contextmanager
 def new_password():
-    password = prompt("New master password: ")
-    if not 12 <= len(password) <= 1024:
-        raise VaultError("master password must be 12–1024 characters")
-    if password != prompt("Confirm master password: "):
-        raise VaultError("passwords do not match")
-    return password
+    with memory.password_input('New master password (12-1024 characters): ') as first:
+        chars = sum((b & 0xc0) != 0x80 for b in first)
+        if not 12 <= chars <= 1024:
+            raise VaultError()
+        with memory.password_input('Confirm master password: ') as second:
+            if not hmac.compare_digest(first, second):
+                raise VaultError()
+        yield first
 
 
-def dispatch(args):
-    path = Path(args.vault).expanduser().absolute()
-    if args.command == "init":
-        initialize(path, new_password())
-        print("Vault created.")
-        return
-    with unlock(path, prompt()) as vault:
-        if args.command == "add":
-            vault.add(args.src, args.name)
-        elif args.command == "get":
-            entry = vault.require(args.name)
-            storage.export_file(args.dest, decode(entry["data"]), path, args.force)
-        elif args.command == "ls":
-            for name in sorted(vault.entries):
-                if name.startswith(args.prefix):
-                    print(name)
-            return
-        elif args.command == "info":
-            entry = vault.require(args.name)
-            for field in ("size", "created", "modified"):
-                print(f"{field}: {entry[field]}")
-            return
-        elif args.command == "mv":
-            from sfm.vault import validate_name
-            entry = vault.require(args.old)
-            validate_name(args.new)
-            if args.new in vault.entries:
-                raise VaultError("name already exists")
-            vault.entries[args.new] = entry
-            del vault.entries[args.old]
-            entry["modified"] = timestamp()
-            vault.save()
-        elif args.command == "rm":
-            vault.require(args.name)
-            del vault.entries[args.name]
-            vault.save()
-        elif args.command == "passwd":
-            vault.password = new_password()
-            vault.save()
-        elif args.command == "rekey":
-            vault.master[:] = get_random_bytes(32)
-            vault.save()
-        elif args.command == "verify":
-            print("Vault authenticated; all files verified.")
-            return
-    print("Done.")
+def validate_args(args):
+    for field in ('vault', 'src', 'dest'):
+        if hasattr(args, field):
+            path = path_arg(getattr(args, field))
+            if path.is_relative_to(audit.location()):
+                raise VaultError()
+            setattr(args, field, path)
+    for field in ('name', 'old', 'new', 'prefix'):
+        value = getattr(args, field, None)
+        if value is not None:
+            filename(value, empty=(field == 'prefix'))
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def operate(args, vault):
+    command = args.command
+    if command == 'add':
+        vault.add(args.src, args.name)
+    elif command == 'get':
+        storage.export_file(args.dest, vault.require(args.name)['data'], vault.fd, args.force)
+    elif command == 'ls':
+        return [name for name in sorted(vault.entries) if name.startswith(args.prefix)]
+    elif command == 'info':
+        entry = vault.require(args.name)
+        return [f'{key}: {entry[key]}' for key in ('size', 'created', 'modified')]
+    elif command == 'mv':
+        entry = vault.require(args.old)
+        if args.new in vault.entries:
+            raise VaultError()
+        vault.entries[args.new] = vault.entries.pop(args.old)
+        entry['modified'] = timestamp()
+        vault.save()
+    elif command == 'rm':
+        vault.remove(args.name)
+    elif command == 'passwd':
+        with new_password() as replacement:
+            vault.password = replacement
+            vault.save()
+    elif command == 'rekey':
+        vault.rekey()
+    elif command == 'verify':
+        return ['Vault authenticated; all files verified.']
+    return ['Done.']
+
+
+def dispatch(args, log):
+    validate_args(args)
+    if args.command == 'init':
+        with new_password() as password:
+            initialize(args.vault, password)
+        return ['Vault created.']
+    with memory.password_input('Master password: ') as password:
+        with unlock(args.vault, password) as vault:
+            audit.record(log, args.command, 'authenticated')
+            return operate(args, vault)
+
+
+def main(argv=None):
     try:
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        dispatch(args)
+        try:
+            args = build_parser().parse_args(argv)
+        except SystemExit as exit_status:
+            if exit_status.code == EXIT_USAGE:
+                with audit.journal() as log:
+                    audit.record(log, 'usage', 'invalid')
+            raise
+        with audit.journal() as log:
+            audit.record(log, args.command, 'started')
+            try:
+                memory.protect_process()
+                lines = dispatch(args, log)
+            except AuthenticationError:
+                audit.record(log, args.command, 'auth_failed')
+                print('sfm: ' + AUTH_ERROR, file=sys.stderr)
+                return EXIT_ERROR
+            except CompletionError:
+                audit.record(log, args.command, 'incomplete')
+                raise
+            except (VaultError, OSError, KeyboardInterrupt, ValueError, termios.error):
+                audit.record(log, args.command, 'denied')
+                raise
+            try:
+                audit.record(log, args.command, 'completed')
+            except OSError:
+                raise CompletionError() from None
+        for line in lines:
+            print(line)
         return EXIT_OK
-    except VaultError as error:
-        print(f"sfm: {error}", file=sys.stderr)
-    except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
-        print("sfm: secure password input unavailable or cancelled", file=sys.stderr)
-    except OSError:
-        # OS errors can contain attacker-controlled paths; keep output constant.
-        print("sfm: filesystem operation failed; check paths, permissions and available space", file=sys.stderr)
+    except CompletionError:
+        print('sfm: completion unconfirmed. Check the result before retrying.', file=sys.stderr)
+    except (VaultError, OSError, KeyboardInterrupt, ValueError, termios.error):
+        print('sfm: operation could not be completed.', file=sys.stderr)
     return EXIT_ERROR
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

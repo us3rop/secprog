@@ -5,11 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from Crypto.Random import get_random_bytes
 
-from sfm import crypto, storage
+from sfm import crypto, memory, storage
 from sfm.crypto import VaultError
 from sfm.vault import initialize, unlock, validate_name
 
-PASSWORD = "test master password phrase"
+PASSWORD = b"test master password phrase"
 
 
 @pytest.fixture(scope="module")
@@ -24,8 +24,8 @@ def test_ciphertext_tampering_rejected(encrypted, field, part):
     raw = bytearray(crypto.decode(envelope[field][part]))
     raw[0] ^= 1
     envelope[field][part] = crypto.encode(raw)
-    with pytest.raises(VaultError, match="wrong password or corrupted vault"):
-        crypto.decrypt(PASSWORD, crypto.pack(envelope))
+    with memory.locked(32) as master, pytest.raises(VaultError, match="wrong password or corrupted vault"):
+        crypto.decrypt(PASSWORD, crypto.pack(envelope), master)
 
 
 def test_kdf_cost_rejected_before_derivation(encrypted, monkeypatch):
@@ -34,14 +34,14 @@ def test_kdf_cost_rejected_before_derivation(encrypted, monkeypatch):
     def forbidden(*args):
         pytest.fail("untrusted KDF settings reached scrypt")
     monkeypatch.setattr(crypto, "derive", forbidden)
-    with pytest.raises(VaultError):
-        crypto.decrypt(PASSWORD, crypto.pack(envelope))
+    with memory.locked(32) as master, pytest.raises(VaultError):
+        crypto.decrypt(PASSWORD, crypto.pack(envelope), master)
 
 
 @pytest.mark.parametrize("raw", [b"", b"not json", b"[]", b"null", b'{"header":{}}'])
 def test_malformed_vault_rejected(raw):
-    with pytest.raises(VaultError):
-        crypto.decrypt(PASSWORD, raw)
+    with memory.locked(32) as master, pytest.raises(VaultError):
+        crypto.decrypt(PASSWORD, raw, master)
 
 
 @pytest.mark.parametrize("name", ["", ".", "..", "../escape", "/absolute", "a/b", "a\\b", "bad\nname", "\x1b[31m", "x" * 256])
@@ -117,23 +117,23 @@ def test_empty_and_binary_contents_survive_rotation(tmp_path):
         source.write_bytes(content)
         with unlock(path, PASSWORD) as vault:
             vault.add(source)
-    new_password = "replacement master passphrase"
+    new_password = b"replacement master passphrase"
     with unlock(path, PASSWORD) as vault:
         vault.master[:] = get_random_bytes(32)
         vault.password = new_password
         vault.save()
     with unlock(path, new_password) as vault:
-        assert crypto.decode(vault.entries["empty"]["data"]) == b""
-        assert crypto.decode(vault.entries["binary"]["data"]) == bytes(range(256))
+        assert vault.entries["empty"]["data"] == b""
+        assert vault.entries["binary"]["data"] == bytes(range(256))
 
 
-def test_insecure_terminal_fallback_is_rejected(tmp_path, monkeypatch):
-    import getpass
-    import warnings
+def test_unavailable_terminal_is_rejected(tmp_path, monkeypatch):
+    from sfm import memory
     from sfm.cli import main
-    def fallback(*args):
-        warnings.warn("cannot hide password", getpass.GetPassWarning)
-        pytest.fail("must not accept echoing input")
-    monkeypatch.setattr("sfm.cli.getpass.getpass", fallback)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr(memory, 'open', unavailable, raising=False)
     assert main(["--vault", str(tmp_path / "vault"), "init"]) == 1
     assert not (tmp_path / "vault").exists()

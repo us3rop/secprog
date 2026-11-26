@@ -1,10 +1,6 @@
-https://github.com/us3rop/secprog
-
 # Checkpoint 2 progress — 5 November 2026
 
-Implemented the file-manager checkpoint using the existing `sfm` package,
-CLI names, Python and PyCryptodome choices. Comments describe security-relevant
-operations briefly; this note and DESIGN.md describe the current implementation.
+This historical note records version 0.2. The current implementation and verification results are in [the checkpoint 3 report](REPORT.md).
 
 | Requirement | Delivered |
 | --- | --- |
@@ -13,7 +9,6 @@ operations briefly; this note and DESIGN.md describe the current implementation.
 | Authentication | Hidden master-password prompt; scrypt unwraps the master key; GCM verification precedes any plaintext export |
 | First-level validation | Logical-name rules, bounded reads, regular-file checks, no final symlinks, hard-link rejection, safe export defaults |
 | Clean installation | Python virtual-environment instructions and pinned direct dependencies in pyproject.toml |
-| Incremental history | Import, implementation, regression-test and documentation commits; full `.git` directory included |
 
 ## Verification
 

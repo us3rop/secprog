@@ -1,14 +1,10 @@
-# sfm — Secure File Manager
+# sfm · Secure File Manager
 
-ICS0022 Secure Programming, checkpoint 2. A local Linux CLI that encrypts files
-and their names in a password-protected vault. Python 3.11+, PyCryptodome,
-AES-256-GCM and scrypt. No network service or GUI.
+A Linux command-line vault for files up to 8 MiB each. One Linux account owns a vault. A master password unlocks its contents and filenames. The encrypted vault is limited to 32 MiB.
 
-## Install and run
+## Install and test
 
-On a clean Linux machine, install Python 3.11+ with pip and venv support
-(on Debian/Ubuntu: `sudo apt install python3 python3-venv python3-pip`).
-Extract this repository, open a terminal in its root, then:
+From the repository root, use Python 3.11 or later with pip and venv support. On Debian or Ubuntu, the venv package is `python3-venv`. The CLI expects a terminal, a mounted `/proc`, an owner-controlled home directory for its audit log, and permission to lock several memory pages. Scrypt uses approximately 128 MiB for each derivation.
 
 ```bash
 python3 -m venv .venv
@@ -18,77 +14,48 @@ sfm --help
 python -m pytest -q
 ```
 
-`python -m sfm` is equivalent to `sfm`. A normal terminal is required for hidden
-password input; redirected input without a controlling terminal is rejected.
-Choose a master passphrase of 12–1024 characters. There is no password recovery.
+## Try a round trip
+
+Use a fresh directory in your home. Type the master passphrase when prompted. New passphrases should contain 12–1024 characters. Terminal input is hidden.
 
 ```bash
+demo=$(mktemp -d "$HOME/sfm-demo.XXXXXX")
+cd "$demo"
+printf 'Hello from sfm!\n' > sample.txt
 sfm --vault ./demo.vault init
-printf 'example contents\n' > sample.txt
 sfm --vault ./demo.vault add sample.txt --as notes.txt
 sfm --vault ./demo.vault ls
-sfm --vault ./demo.vault info notes.txt
 sfm --vault ./demo.vault get notes.txt restored.txt
-cmp sample.txt restored.txt
+cmp sample.txt restored.txt && echo 'Files match'
+sfm --vault ./demo.vault rm notes.txt
 sfm --vault ./demo.vault verify
 ```
 
-Every command except help/version prompts for the master password. Initialization
-and password changes ask for confirmation. Passwords are never arguments or
-printed; file contents are exported to a file, never displayed by the CLI.
-Imported source files remain on disk in their original form.
+The source and exported file are plaintext. Removing a vault entry affects only the vault. A lost master password cannot be recovered.
 
 ## Commands
 
-Put `--vault PATH` **before** the command; the default is `~/.sfm-vault`.
-The vault's parent directory must already exist. `init` refuses an existing path.
+Place `--vault PATH` before the command. The default is `~/.sfm-vault`. Both `sfm` and `python -m sfm` use the same interface.
 
-| Command | Behaviour |
+| Command | Result |
 | --- | --- |
-| `init` | Create a private vault and set its password |
-| `add SRC [--as NAME]` | Import a regular file; reject duplicate names |
-| `get NAME DEST [--force]` | Export after authentication; refuse overwrite by default |
-| `ls [PREFIX]` | List matching logical names |
-| `info NAME` | Show byte size and UTC timestamps |
-| `mv OLD NEW` | Rename without replacing another entry |
-| `rm NAME` | Remove an entry |
-| `verify` | Authenticate the whole vault and validate every entry |
-| `passwd` | Change the password, keeping the master key |
-| `rekey` | Generate a new master key and re-encrypt the vault |
+| `init` | Create a new vault in an existing owner-controlled directory |
+| `add SRC [--as NAME]` | Import an owned regular file with a unique logical name |
+| `get NAME DEST [--force]` | Export to a private file. Replacement requires an existing owned regular file or a new destination |
+| `ls [PREFIX]` | List names matching the optional prefix |
+| `info NAME` | Show size and UTC timestamps |
+| `mv OLD NEW` | Rename an entry without replacing another |
+| `rm NAME` | Delete the entry, rotate the key and overwrite the previous vault inode |
+| `verify` | Check authentication and the complete record structure |
+| `passwd` | Set and confirm a new master password |
+| `rekey` | Generate a fresh master key and rewrite the vault |
 
-Logical names are 1–255 printable characters without `/` or `\`; `.` and `..`
-are rejected. Quote paths containing spaces; use `--` before positional paths
-starting with `-`. Exit codes: 0 success, 1 operation failure, 2 argument error.
+Logical names are printable, at most 255 characters, and cannot contain a slash, backslash, or the dot names `.` and `..`. Quote shell arguments that contain spaces or punctuation. Host paths may be relative or absolute. Use direct paths to the files you own. The program rejects `..` components, symlinks, special files, multiply linked input files and unsafe writable ancestors. Existing vault and audit directories must be private. Export targets must be outside the active vault and audit directory.
 
-## Storage and limits
+## Audit, backups and compatibility
 
-The vault directory is mode 0700; `vault.json` is mode 0600. Its public envelope
-contains the version, salt, fixed scrypt parameters, encrypted master key and
-ciphertexts. Names, contents, sizes and timestamps are encrypted together.
-Never manually edit these files. Back up the complete vault while no command is
-running; test the copy with `verify` before relying on it.
+Audit records are written to `~/.sfm-audit/events.jsonl`. Each JSON line contains UTC time, Linux UID, command and event. Exit codes are 0 for success, 1 for an operation failure, and 2 for invalid arguments. If the CLI reports **completion unconfirmed**, inspect the vault with `ls` or `verify` before retrying. A change may already have been published.
 
-Files are limited to 8 MiB; the serialized encrypted vault is limited to 32 MiB.
-The entire vault is authenticated and loaded in memory for each command. Each
-save rewrites it atomically; commands use an exclusive directory lock. This is
-the bounded checkpoint 2 format, not the planned chunked object store.
+Back up the closed vault to another owner-only directory. Version 0.3 reads checkpoint 2 vaults. Read-only commands retain their original format. The first successful write upgrades the vault to version 2. Use version 0.3 for that vault afterward. Old backups can still be opened with their original passwords.
 
-Use trusted parent directories. Final path components are opened without following
-symlinks; special files and multiply linked source/vault files are rejected.
-Exports inside the vault are rejected. Exports are plaintext mode 0600 files;
-`--force` replaces an existing regular file. Deletion and password changes cannot
-erase old filesystem snapshots or backups.
-
-This educational implementation does not protect an unlocked process from
-malware/root, guarantee memory erasure, detect whole-vault rollback, or enforce
-a persistent password-attempt limit. Scrypt uses about 128 MiB per derivation;
-leave additional RAM available for the vault and Python process. Windows/macOS
-are outside scope.
-
-## Repository
-
-- `src/sfm/`: CLI, cryptography, storage and vault operations.
-- `tests/`: functional and security regression tests.
-- [Current design](docs/DESIGN.md): architecture and implemented mitigations.
-- [Progress note](docs/PROGRESS.md): checkpoint coverage, validation and limits.
-- `docs/checkpoint1/`: original design and diagram, retained as historical material.
+[Draft report (PDF)](docs/checkpoint3/REPORT.pdf) · [Editable report (Markdown)](docs/checkpoint3/REPORT.md) · [Vault format and architecture](docs/checkpoint2/DESIGN.md) · [Checkpoint 2 progress note](docs/checkpoint2/PROGRESS.md)

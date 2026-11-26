@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import pytest
 
 from sfm.cli import EXIT_ERROR, build_parser, main
@@ -8,12 +6,12 @@ PASSWORD = "correct horse battery staple"
 
 
 @pytest.fixture
-def cli(tmp_path, monkeypatch):
+def cli(tmp_path, answers):
+    supply = answers
     vault = tmp_path / "vault"
 
     def run(*args, answers=(PASSWORD,)):
-        responses = iter(answers)
-        monkeypatch.setattr("sfm.cli.getpass.getpass", lambda _: next(responses))
+        supply(*answers)
         return main(["--vault", str(vault), *map(str, args)])
 
     assert run("init", answers=(PASSWORD, PASSWORD)) == 0
@@ -104,8 +102,8 @@ def test_unsafe_paths(cli, tmp_path):
     assert source.read_text() == "secret"
 
 
-def test_invalid_password_creation(tmp_path, monkeypatch):
-    monkeypatch.setattr("sfm.cli.getpass.getpass", lambda _: "short")
+def test_invalid_password_creation(tmp_path, answers):
+    answers("short")
     path = tmp_path / "vault"
     assert main(["--vault", str(path), "init"]) == 1
     assert not path.exists()
