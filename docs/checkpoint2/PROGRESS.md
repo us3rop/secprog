@@ -1,6 +1,6 @@
 # Checkpoint 2 progress — 5 November 2026
 
-This historical note records version 0.2. The current implementation and verification results are in [the checkpoint 3 report](REPORT.md).
+This historical note records version 0.2. The current implementation and verification results are in [the checkpoint 3 report](../checkpoint3/REPORT.md).
 
 | Requirement | Delivered |
 | --- | --- |
