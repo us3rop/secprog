@@ -25,3 +25,15 @@ def answers(monkeypatch):
                 yield secret
         monkeypatch.setattr(memory, 'password_input', read)
     return supply
+
+
+@pytest.fixture(autouse=True)
+def private_test_permissions():
+    """Create private test files regardless of the user's default umask."""
+    import os
+
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
