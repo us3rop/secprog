@@ -35,4 +35,4 @@ The reader checks unique JSON keys, UTC timestamp syntax, names, sizes, record c
 4. For each replaced revision, keep a descriptor to the old file. After publication, confirm it has no links, overwrite its original length with zero bytes and sync it before closing. A failure after publication gives an uncertain completion outcome.
 5. On every session exit, clear file buffers and the entry table. Wipe locked key and password pages before releasing their mappings.
 
-Only the vault owner can operate on its entries. The ownership boundary, the scope of overwrite-based deletion and the remaining memory limitations are described in the [draft report](REPORT.md).
+Only the vault owner can operate on its entries. The ownership boundary, the scope of overwrite-based deletion and the remaining memory limitations are described in the [draft report](../checkpoint3/REPORT.md).
